@@ -192,6 +192,7 @@ def main():
 						if uid not in seen_vcc_nodes:
 							vcc_nodes.append(n)
 							seen_vcc_nodes.add(uid)
+						continue
 					# Nodes only containing 1 wire are just part of the tile and don't need
 					# an explicit data structure wasting memory
 					if len(n.wires) > 1:
