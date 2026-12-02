@@ -258,6 +258,108 @@ class Site:
 		vsite = Site(self.tile, self.name, self.index, self.grid_xy, self.data.variants[vtype], self)
 		return vsite
 
+	def _bel_connectivity_fingerprint(self, bel, z_fn=None):
+		# Full-connectivity fingerprint of a BEL: type, class, routing-only
+		# semantics (bel_class RBEL) and every pin (name, direction, wire name).
+		# Wire identity is compared by NAME, not index: index spaces are
+		# per-variant SiteData and are not comparable across variants.
+		pins = tuple(sorted(
+			(p.name, p.dir(), p.site_wire().name())
+			for p in bel.pins()
+		))
+		z = z_fn(bel) if z_fn is not None else None
+		return (bel.bel_type(), bel.bel_class(), pins, z)
+
+	def _bel_types_variant_label_compatible(self, ta, tb, va, vb):
+		# True when the two native bel types are the same logical type:
+		# identical, or differing only by the variants' own prefixes
+		# (e.g. ILOGICE3_CE1USED vs ILOGICE2_CE1USED, primary RAMBFIFO36E1_
+		# vs folded RAMB36E1_ RBEL labels). Any other difference is a real
+		# conflict, not a label.
+		if ta == tb:
+			return True
+		pa, pb = va + "_", vb + "_"
+		return (ta.startswith(pa) and tb.startswith(pb)
+			and ta[len(pa):] == tb[len(pb):])
+
+	def merged_variant_bels(self, skip_variants=(), z_fn=None):
+		# Model-level BEL dedup: group BELs of this site by name across site
+		# variants (grouping key = (site, bel_name); 'site' is implicit since
+		# this method runs per Site). Duplicate BEL names in the flat chipdb
+		# are the upstream defect class that breaks archcheck
+		# (DUPLICATE BEL NAME) and getBelByName resolution, so per site every
+		# name must be emitted at most once.
+		#
+		# Policy per name group:
+		#   identical (label-compatible native type, same class/pins/z):
+		#     emit only the primary variant's copy -> merged audit entry.
+		#   real connectivity conflict (e.g. D2OBYP_SRC wired to IDELMUXE3_OUT
+		#     in ILOGICE3 but IDELMUX_OUT in ILOGICE2):
+		#     keep the primary copy, DROP the non-primary copy -> dropped audit
+		#     entry. The artix7 packer binds BELs by name and targets primary
+		#     variants only, so dropped variant-specific wiring is unused on
+		#     this device; a hard fail here would leave 35t unbuildable.
+		#
+		# Returns (emit, merged, dropped):
+		#   emit    = [(variant_idx, SiteBEL)] — deduped, original order kept
+		#   merged  = [(bel_name, primary_variant, folded_variant)]
+		#   dropped = [(bel_name, kept_variant, dropped_variant, reason)]
+		groups = {}
+		order = []
+		for variant_idx, variant in enumerate(self.available_variants()):
+			if variant in skip_variants:
+				continue
+			for bel in self.variant(variant).bels():
+				fp = self._bel_connectivity_fingerprint(bel, z_fn)
+				if bel.name() not in groups:
+					order.append(bel.name())
+				groups.setdefault(bel.name(), []).append(
+					(variant_idx, variant, bel, fp))
+		emit = []
+		merged = []
+		dropped = []
+		for name in order:
+			group = groups[name]
+			keep_variant_idx, keep_variant, keep_bel, keep_fp = group[0]
+			for variant_idx, variant, bel, fp in group[1:]:
+				same = (fp[1] == keep_fp[1] and fp[2] == keep_fp[2]
+					and fp[3] == keep_fp[3]
+					and self._bel_types_variant_label_compatible(
+						keep_fp[0], fp[0], keep_variant, variant))
+				if not same:
+					reason = (
+						"BEL_MODEL_DEDUP_CONFLICT: site {} (primary type {}): "
+						"bel '{}' differs between variants '{}' and '{}': "
+						"bel_type {} vs {}; bel_class {} vs {}; "
+						"z {} vs {}; pin/wire diffs: {}".format(
+							self.name, self.site_type(), name,
+							keep_variant, variant,
+							keep_fp[0], fp[0],
+							keep_fp[1], fp[1],
+							keep_fp[3], fp[3],
+							self._bel_pin_diffs(keep_fp[2], fp[2])))
+					dropped.append((name, keep_variant, variant, reason))
+					continue
+				merged.append((name, keep_variant, variant))
+			emit.append((keep_variant_idx, keep_bel))
+		return emit, merged, dropped
+
+	def _bel_pin_diffs(self, keep_pins_fp, other_pins_fp):
+		# Exact per-pin diagnostics between two variants' same-named BEL.
+		keep_pins = {p[0]: p for p in keep_pins_fp}
+		other_pins = {p[0]: p for p in other_pins_fp}
+		pin_diffs = []
+		for pn in sorted(set(keep_pins) | set(other_pins)):
+			kp = keep_pins.get(pn)
+			op = other_pins.get(pn)
+			if kp != op:
+				pin_diffs.append("pin '{}': primary {} vs {}".format(
+					pn,
+					"absent" if kp is None else kp,
+					"absent" if op is None else op))
+		return "; ".join(pin_diffs) if pin_diffs else \
+			"<pins identical; see type/class/z above>"
+
 class Tile:
 	def __init__(self, x, y, name, data, interconn_xy, site_insts):
 		self.x = x

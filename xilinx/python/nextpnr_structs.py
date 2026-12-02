@@ -3,6 +3,22 @@ import constid
 import bels
 import parse_sdf
 
+# Aggregated model-level BEL dedup audit trail, filled during tile type
+# construction: {(tile_type, site_type, bel_name): folded_variant_count}
+BEL_DEDUP_STATS = {}
+# (tile_type, site_type, bel_name) -> dropped non-primary copies with a real
+# connectivity conflict (kept primary copy); reasons in BEL_DEDUP_DROP_REASONS.
+BEL_DEDUP_DROPPED = {}
+BEL_DEDUP_DROP_REASONS = {}
+# Aggregated model-level SITE-PIP dedup audit trail: site pips are emitted per
+# site variant; identical (site, bel, bel_input) copies across variants are
+# folded onto the primary-variant pip record.
+# {(tile_type, site_type, bel_name, bel_pin): folded_variant_count}
+SITEPIP_DEDUP_STATS = {}
+# {(tile_type, site_type, bel_name, bel_pin): (kept_variant, dropped_variant,
+#   reason)} for copies whose connectivity genuinely differs across variants.
+SITEPIP_DEDUP_DROPPED = {}
+
 class NextpnrPipType(Enum):
 	TILE_ROUTING = 0
 	SITE_ENTRANCE = 1
@@ -281,6 +297,9 @@ class NextpnrTileType:
 		self.wires = []
 		self.pips = []
 		self.sitewire_to_tilewire_idx = {}
+		# Site-pip dedup: (site primary index, bel constid, pin constid) -> pip
+		# index of the emitted (primary-variant) representation.
+		self.site_pip_by_key = {}
 		# Import tile wires
 		# Track GND_WIRE / VCC_WIRE tile-wire indices for the pseudo-pip bridges below.
 		# (prjxray tags those with intent HVCCGNDOUT, not PSEUDO_GND, so the constant-
@@ -324,13 +343,29 @@ class NextpnrTileType:
 		# Import sites
 		for s in tile.sites():
 			seen_pins = set() # set of (pinname, sitewire name)
+			# Model-level BEL dedup: group by (site, bel_name) across site
+			# variants BEFORE emission. Identical connectivity -> single BEL
+			# representation from the primary variant; real connectivity
+			# conflicts keep the primary copy and DROP the non-primary copy
+			# (recorded in BEL_DEDUP_DROPPED, printed by bbaexport). Pins and
+			# site pips below still iterate every variant unchanged (they
+			# carry their own dedup/policy rules).
+			emit_bels, merged_bels, dropped_bels = s.merged_variant_bels(
+				z_fn=lambda bel: bels.get_bel_z_override(bel, 0))
+			for bel_name, primary_variant, folded_variant in merged_bels:
+				key = (tile.tile_type(), s.site_type(), bel_name)
+				BEL_DEDUP_STATS[key] = BEL_DEDUP_STATS.get(key, 0) + 1
+			for bel_name, kept_variant, dropped_variant, reason in dropped_bels:
+				dkey = (tile.tile_type(), s.site_type(), bel_name)
+				BEL_DEDUP_DROPPED[dkey] = BEL_DEDUP_DROPPED.get(dkey, 0) + 1
+				if reason not in BEL_DEDUP_DROP_REASONS:
+					BEL_DEDUP_DROP_REASONS[dkey] = reason
+			for variant_idx, bel in emit_bels:
+				self.add_bel(variant_idx, bel)
 			for variant_idx, variant in enumerate(s.available_variants()):
 				if variant in ("FIFO36E1", ): #unsupported atm
 					continue
 				sv = s.variant(variant)
-				# Import site variant bels
-				for bel in sv.bels():
-					self.add_bel(variant_idx, bel)
 				# Import site variant pins as site IO pips
 				for pin in sv.pins():
 					pin_key = (pin.name(), pin.site_wire().name())
@@ -408,6 +443,34 @@ class NextpnrTileType:
 			(bel_name.startswith("TFBUSED")) or \
 			(bel_name == "OMUX"):
 			return None
+		np_site = sp.site.primary.index
+		np_bel = constid.make(bel_name)
+		np_extra = constid.make(bel_pin)
+		np_from = self.sitewire_to_tilewire(sp.src_wire())
+		np_to = self.sitewire_to_tilewire(sp.dst_wire())
+		# Model-level site-pip dedup: pips are enumerated per site variant, but
+		# chipdb pip names are keyed by (site, bel, bel_input) -- emitting the
+		# same triple twice makes getPipByName ambiguous. Fold identical
+		# copies onto the primary-variant record; a copy with a genuine
+		# connectivity conflict is DROPPED with a loud audit (artix7 packing
+		# only uses primary-variant site pips).
+		key = (np_site, np_bel, np_extra)
+		if key in self.site_pip_by_key:
+			existing = self.pips[self.site_pip_by_key[key]]
+			stat_key = (self.type, sp.site.primary.site_type(), bel_name, bel_pin)
+			if existing.from_wire == np_from and existing.to_wire == np_to:
+				SITEPIP_DEDUP_STATS[stat_key] = SITEPIP_DEDUP_STATS.get(stat_key, 0) + 1
+				return existing
+			SITEPIP_DEDUP_DROPPED[stat_key] = (
+				sp.site.primary.site_type(),
+				sp.site.data.site_type,
+				"SITEPIP_DEDUP_CONFLICT: site {} (primary type {}): pip {}/{} has "
+				"wires {}->{} in variant {} but {}->{} in the kept record".format(
+					sp.site.primary.name, sp.site.primary.site_type(),
+					bel_name, bel_pin,
+					existing.from_wire, existing.to_wire, site_variant_idx,
+					np_from, np_to))
+			return None
 		# FIXME get from SDF
 		timing_class = self.timing.get_pip_class(
 			is_buffered=True,
@@ -417,16 +480,17 @@ class NextpnrTileType:
 			c=0
 		)
 		np = NextpnrPip(index=len(self.pips),
-			from_wire=self.sitewire_to_tilewire(sp.src_wire()),
-			to_wire=self.sitewire_to_tilewire(sp.dst_wire()),
+			from_wire=np_from,
+			to_wire=np_to,
 			timing_class=timing_class, pip_type=NextpnrPipType.SITE_INTERNAL
 		)
 		self.wires[np.from_wire].pips_dh.append(np.index)
 		self.wires[np.to_wire].pips_uh.append(np.index)
-		np.bel = constid.make(bel_name)
-		np.site = sp.site.primary.index
+		np.bel = np_bel
+		np.site = np_site
 		np.site_variant = site_variant_idx
-		np.extra_data = constid.make(bel_pin)
+		np.extra_data = np_extra
+		self.site_pip_by_key[key] = np.index
 		self.pips.append(np)
 		return np
 

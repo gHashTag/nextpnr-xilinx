@@ -3,6 +3,7 @@ from bba import BBAWriter
 import sys, argparse
 import bels, constid
 from nextpnr_structs import *
+import nextpnr_structs
 import os
 
 def main():
@@ -50,6 +51,32 @@ def main():
 			if ntt.cell_timing is not None:
 				timing.add_tile(ntt.cell_timing)
 	timing.sort_tiles()
+
+	# Model-level BEL dedup audit trail
+	bel_dedup_total = sum(nextpnr_structs.BEL_DEDUP_STATS.values())
+	print("BEL_MODEL_DEDUP: {} duplicate (site, bel_name) alternate representations merged".format(bel_dedup_total))
+	for (tt_name, site_type, bel_name), cnt in sorted(nextpnr_structs.BEL_DEDUP_STATS.items()):
+		print("BEL_MODEL_DEDUP: tile_type={} site_type={} bel={} folded={} occurrences".format(tt_name, site_type, bel_name, cnt))
+	if bel_dedup_total == 0:
+		print("BEL_MODEL_DEDUP: WARNING - zero merges; dedup may not be active for this device")
+	# Conflicting same-named bels: primary kept, non-primary dropped.
+	bel_drop_total = sum(nextpnr_structs.BEL_DEDUP_DROPPED.values())
+	print("BEL_MODEL_DEDUP: {} conflicting same-named non-primary BEL copies dropped (primary kept)".format(bel_drop_total))
+	for (tt_name, site_type, bel_name), cnt in sorted(nextpnr_structs.BEL_DEDUP_DROPPED.items()):
+		print("BEL_MODEL_DEDUP: DROPPED tile_type={} site_type={} bel={} occurrences={} reason={}".format(
+			tt_name, site_type, bel_name, cnt,
+			nextpnr_structs.BEL_DEDUP_DROP_REASONS.get((tt_name, site_type, bel_name), "<detail not recorded>")))
+	# Model-level SITE-PIP dedup audit trail
+	sp_dedup_total = sum(nextpnr_structs.SITEPIP_DEDUP_STATS.values())
+	print("SITEPIP_MODEL_DEDUP: {} duplicate (site, bel, bel_input) alternate site pips merged".format(sp_dedup_total))
+	for (tt_name, site_type, bel_name, bel_pin), cnt in sorted(nextpnr_structs.SITEPIP_DEDUP_STATS.items()):
+		print("SITEPIP_MODEL_DEDUP: tile_type={} site_type={} bel={} pin={} folded={} occurrences".format(
+			tt_name, site_type, bel_name, bel_pin, cnt))
+	sp_drop_total = len(nextpnr_structs.SITEPIP_DEDUP_DROPPED)
+	print("SITEPIP_MODEL_DEDUP: {} conflicting non-primary site pips dropped (primary kept)".format(sp_drop_total))
+	for (tt_name, site_type, bel_name, bel_pin), (_, _, reason) in sorted(nextpnr_structs.SITEPIP_DEDUP_DROPPED.items()):
+		print("SITEPIP_MODEL_DEDUP: DROPPED tile_type={} site_type={} bel={} pin={} reason={}".format(
+			tt_name, site_type, bel_name, bel_pin, reason))
 
 	# Import tile instances
 	tile_insts = []
